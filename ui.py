@@ -3649,17 +3649,15 @@ class MainWindow(QMainWindow):
             url = model_path
             src_url = url
             
-            import base64
             from pathlib import Path
             if url and not url.startswith("http") and not url.startswith("data:"):
                 p = Path(url).expanduser()
                 if p.exists():
                     try:
-                        mime = "model/gltf-binary" if p.suffix.lower() == ".glb" else "model/gltf+json"
-                        b64 = base64.b64encode(p.read_bytes()).decode('utf-8')
-                        src_url = f"data:{mime};base64,{b64}"
+                        from core.local_asset_server import register_file
+                        src_url = register_file(p)
                     except Exception as e:
-                        print(f"Error encoding 3D model: {e}")
+                        print(f"Error serving 3D model: {e}")
                         
             html = f"""
             <!DOCTYPE html>
@@ -4725,7 +4723,22 @@ class MainWindow(QMainWindow):
         self.hud.glance(0.0, -0.85, hold=1.3)
         self._content_title_lbl.setText(title.upper()[:48])
         self._content_ts_lbl.setText(_time.strftime("%H:%M:%S"))
-        self._content_display.setPlainText(text)
+        try:
+            from core.hud_markdown import looks_like_markdown, markdown_to_hud_html
+            if looks_like_markdown(text):
+                self._content_display.setHtml(
+                    markdown_to_hud_html(
+                        text,
+                        text_color=C.TEXT,
+                        heading_color=C.WHITE,
+                        accent_color=C.PRI,
+                        code_bg=C.BG,
+                    )
+                )
+            else:
+                self._content_display.setPlainText(text)
+        except Exception:
+            self._content_display.setPlainText(text)
         self._content_display.moveCursor(
             self._content_display.textCursor().MoveOperation.Start
         )

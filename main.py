@@ -1008,6 +1008,13 @@ class YamkLive:
         _all_decls = (TOOL_DECLARATIONS
                       + self._action_registry.get_tool_declarations()
                       + self._plugin_registry.get_tool_declarations())
+        try:
+            _profiles = _cfg.get("tool_profiles") if isinstance(_cfg, dict) else None
+            if _profiles:
+                from core.tool_router import filter_declarations
+                _all_decls = filter_declarations(_all_decls, _profiles)
+        except Exception:
+            pass
         _names = {(d.get("name") if isinstance(d, dict) else getattr(d, "name", ""))
                   for d in _all_decls}
         sys_prompt = _render_prompt(sys_prompt, {

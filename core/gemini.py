@@ -225,6 +225,49 @@ _GONE_SECONDS = 6 * 60 * 60
 _UNAVAILABLE_SECONDS = 30 * 60
 _cooldown: dict[str, float] = {}
 _cool_lock = threading.Lock()
+_stats: dict[str, dict] = {}
+_stats_lock = threading.Lock()
+
+
+def _record_stat(model: str, ok: bool, elapsed_ms: float) -> None:
+    with _stats_lock:
+        s = _stats.setdefault(model, {
+            "calls": 0,
+            "successes": 0,
+            "failures": 0,
+            "last_latency_ms": 0.0,
+            "total_latency_ms": 0.0,
+        })
+        s["calls"] += 1
+        if ok:
+            s["successes"] += 1
+        else:
+            s["failures"] += 1
+        s["last_latency_ms"] = round(elapsed_ms, 1)
+        s["total_latency_ms"] += elapsed_ms
+
+
+def get_telemetry() -> dict:
+    """Return live Gemini ladder telemetry (per-model stats & active cooldowns)."""
+    now = time.monotonic()
+    with _cool_lock:
+        cooldowns = {
+            m: round(until - now, 1)
+            for m, until in _cooldown.items()
+            if until > now
+        }
+    with _stats_lock:
+        models = {}
+        for m, s in _stats.items():
+            calls = s["calls"] or 1
+            models[m] = {
+                "calls": s["calls"],
+                "successes": s["successes"],
+                "failures": s["failures"],
+                "last_latency_ms": s["last_latency_ms"],
+                "avg_latency_ms": round(s["total_latency_ms"] / calls, 1),
+            }
+    return {"cooldowns": cooldowns, "models": models}
 
 
 def _cool(model: str, seconds: float = _COOLDOWN_SECONDS) -> None:
@@ -572,16 +615,19 @@ def call(contents, tier: str = FAST, config=None,
     cl = None
     tried = [m for m in ladder if not _cooling(m)] or list(ladder)
     for model in tried:
+        t0 = time.monotonic()
         try:
             if model == LIVE:
                 reply = _live_call(contents, config, timeout_ms, resolved_key)
                 if reply is not None:
+                    _record_stat(model, True, (time.monotonic() - t0) * 1000.0)
                     return reply
                 raise RuntimeError("the Live turn came back empty")
             
             if "/" in model or model.startswith("claude-"):
                 reply = _call_third_party(model, contents, config, timeout_ms)
                 if reply is not None:
+                    _record_stat(model, True, (time.monotonic() - t0) * 1000.0)
                     return reply
                 raise RuntimeError("the third-party turn came back empty")
 
@@ -590,8 +636,11 @@ def call(contents, tier: str = FAST, config=None,
             kwargs = {"model": model, "contents": contents}
             if config is not None:
                 kwargs["config"] = config
-            return cl.models.generate_content(**kwargs)
+            res = cl.models.generate_content(**kwargs)
+            _record_stat(model, True, (time.monotonic() - t0) * 1000.0)
+            return res
         except Exception as e:
+            _record_stat(model, False, (time.monotonic() - t0) * 1000.0)
             msg = str(e)
             if is_quota_error(msg):
                 _cool(model)

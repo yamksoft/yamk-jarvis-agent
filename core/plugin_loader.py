@@ -271,6 +271,17 @@ def discover_plugins(plugins_dir: Path, core_tool_names: set[str],
         else:
             logger(f"Plugin rejected: {path.name} — {rec.error}")
 
+    # Optional MCP servers from config/mcp_servers.json
+    try:
+        from core.mcp_bridge import discover_mcp_plugins
+        mcp_records = discover_mcp_plugins(core_tool_names | set(valid.keys()), logger=logger)
+        for mrec in mcp_records:
+            all_records.append(mrec)
+            if mrec.valid:
+                valid[mrec.name] = mrec
+    except Exception as exc:
+        logger(f"MCP discovery skipped: {exc}")
+
     notify = notify or (lambda _msg: None)
     registry = PluginRegistry(valid, logger, notify)
     registry._all_records = all_records

@@ -1,4 +1,5 @@
 import json
+import math
 import re
 from datetime import datetime
 from threading import Lock
@@ -14,6 +15,7 @@ def get_base_dir() -> Path:
 
 BASE_DIR         = get_base_dir()
 MEMORY_PATH      = BASE_DIR / "memory" / "long_term.json"
+EPISODES_PATH    = BASE_DIR / "memory" / "episodes.json"
 _lock            = Lock()
 MAX_VALUE_LENGTH = 380
 
@@ -326,46 +328,134 @@ def format_memory_for_prompt(memory: dict | None) -> str:
 
 # ── Recall ────────────────────────────────────────────────────────────────────
 
-def _score(query_words: list[str], cat: str, key: str, value: str) -> int:
-    """Cheap lexical relevance. No embeddings, no network, no model call - this
-    runs in well under a millisecond, which is the entire point: recall must
-    cost one model round trip, never two."""
-    hay_key = _pretty(key).lower()
-    hay_val = value.lower()
-    score   = 0
+_AR_DIACRITICS = re.compile(r"[\u064B-\u065F\u0670\u0640]")
+
+
+def _normalize_text(text: str) -> str:
+    """Normalize Arabic and Latin text for resilient lexical + stem matching."""
+    t = (text or "").lower()
+    t = _AR_DIACRITICS.sub("", t)
+    t = t.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
+    t = t.replace("ة", "ه").replace("ى", "ي")
+    return t
+
+
+def _tokenize(text: str) -> list[str]:
+    norm = _normalize_text(text)
+    tokens = [w for w in re.split(r"[^\w]+", norm) if len(w) > 1]
+    out: list[str] = []
+    for w in tokens:
+        out.append(w)
+        # Light Arabic definite-article / prefix stripping for recall resilience
+        if len(w) > 4 and w.startswith("ال"):
+            out.append(w[2:])
+    return list(dict.fromkeys(out))
+
+
+def _trigrams(s: str) -> set[str]:
+    if len(s) < 3:
+        return {s} if s else set()
+    return {s[i:i + 3] for i in range(len(s) - 2)}
+
+
+def _score(query_words: list[str], cat: str, key: str, value: str,
+           idf: dict[str, float] | None = None) -> float:
+    """Fast local BM25-inspired + Arabic-normalized + trigram-fallback scorer."""
+    hay_key = _normalize_text(_pretty(key))
+    hay_val = _normalize_text(value)
+    hay_cat = _normalize_text(cat)
+    hay_tokens = set(_tokenize(f"{hay_key} {hay_val} {hay_cat}"))
+    score = 0.0
     for w in query_words:
         if not w:
             continue
+        weight = idf.get(w, 1.0) if idf else 1.0
         if w == hay_key:
-            score += 10
+            score += 10.0 * weight
         elif w in hay_key:
-            score += 6
-        if w in hay_val:
-            score += 3
-        if w in cat:
-            score += 1
+            score += 6.0 * weight
+        if w in hay_tokens:
+            score += 4.0 * weight
+        elif w in hay_val:
+            score += 3.0 * weight
+        elif len(w) >= 4:
+            # Soft trigram overlap for typos / morphological variants
+            wt = _trigrams(w)
+            for ht in hay_tokens:
+                if len(ht) >= 4:
+                    inter = len(wt & _trigrams(ht))
+                    union = len(wt | _trigrams(ht))
+                    if union and (inter / union) >= 0.35:
+                        score += 2.0 * weight
+                        break
+        if w in hay_cat:
+            score += 1.0 * weight
     return score
 
 
+def _load_episodes() -> list[dict]:
+    if not EPISODES_PATH.exists():
+        return []
+    try:
+        data = json.loads(EPISODES_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _append_episode(entry: dict) -> None:
+    episodes = _load_episodes()
+    episodes.append(entry)
+    episodes = episodes[-200:]
+    EPISODES_PATH.parent.mkdir(parents=True, exist_ok=True)
+    EPISODES_PATH.write_text(
+        json.dumps(episodes, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+
 def search_memory(query: str, limit: int = 8) -> str:
-    """Find stored facts matching `query`. Backs the recall_memory tool.
+    """Find stored facts and past session episodes matching `query`.
+    Backs the recall_memory tool.
 
     An empty query is treated as "show me everything you know", capped - the
     model asks that when the user says "what do you remember about me?"."""
     memory = load_memory()
-    words  = [w for w in re.split(r"[^\w]+", (query or "").lower()) if len(w) > 1]
+    words  = _tokenize(query or "")
 
-    rows: list[tuple[int, str, str, str]] = []
+    docs: list[tuple[str, str, str]] = []
     for cat, items in memory.items():
         if not isinstance(items, dict):
             continue                     # skip 'sessions', which is a list
         for key, entry in items.items():
             val = _entry_value(entry)
-            if not val:
-                continue
-            s = _score(words, cat, key, val) if words else 1
-            if s > 0:
-                rows.append((s, cat, key, val))
+            if val:
+                docs.append((cat, key, val))
+
+    # Include archived episodic summaries when searching with a query
+    if words:
+        for ep in _load_episodes():
+            summary = str(ep.get("summary", "") or "").strip()
+            date = str(ep.get("date", "") or "").strip()
+            if summary:
+                docs.append(("episode", date or "past_session", summary))
+
+    # Compute lightweight IDF across all docs for the query terms
+    idf: dict[str, float] = {}
+    if words and docs:
+        n_docs = len(docs)
+        for w in words:
+            df = sum(
+                1 for cat, key, val in docs
+                if w in _normalize_text(f"{_pretty(key)} {val} {cat}")
+            )
+            idf[w] = math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5))
+
+    rows: list[tuple[float, str, str, str]] = []
+    for cat, key, val in docs:
+        s = _score(words, cat, key, val, idf=idf) if words else 1.0
+        if s > 0:
+            rows.append((s, cat, key, val))
 
     if not rows:
         return (f"Nothing stored about '{query}'." if query
@@ -451,6 +541,7 @@ def save_session_summary(summary: str, language: str = "") -> None:
             json.dumps(memory, indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
+        _append_episode(entry)
     print(f"[Memory] 📝 Session saved ({entry['date']}): {summary[:60]}…")
 
 

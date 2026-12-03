@@ -795,6 +795,28 @@ class DashboardServer:
                 pass
             return JSONResponse({"files": files})
 
+        @app.get("/api/telemetry")
+        async def get_telemetry_ep(req: Request):
+            if not _auth(req):
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+            data: dict = {}
+            try:
+                from core import gemini
+                data["gemini"] = gemini.get_telemetry()
+            except Exception as e:
+                data["gemini"] = {"error": str(e)}
+            try:
+                from core import undo
+                data["undo_history"] = undo.history()
+            except Exception:
+                data["undo_history"] = []
+            try:
+                from actions import task_runner
+                data["background_tasks"] = task_runner.get_task_status()
+            except Exception:
+                data["background_tasks"] = ""
+            return JSONResponse(data)
+
         @app.get("/uploads/{filename}")
         async def download_file(filename: str, token: str = ""):
             # Auth via query param — browser <a download> can't send custom headers

@@ -396,7 +396,7 @@ def save_plugin_enabled(plugin_name: str, enabled: bool) -> None:
 # ── Offline / Local Mode Toggle & Local Model Paths ──────────────────────────
 # Set DEFAULT_OFFLINE_MODE = True to run fully offline via LM Studio / Ollama +
 # local Whisper + local SILMA TTS, or False to use Gemini Live API.
-DEFAULT_OFFLINE_MODE = False
+DEFAULT_OFFLINE_MODE = True
 
 
 def get_offline_mode() -> bool:

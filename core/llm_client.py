@@ -59,6 +59,16 @@ def _load_config() -> dict:
         return {}
 
 
+def get_llm_api_key() -> str:
+    """Return optional Bearer API key for OpenAI-compatible servers (e.g. LM Studio)."""
+    return str(_load_config().get("llm_api_key", "") or "").strip()
+
+
+def _openai_headers() -> dict[str, str]:
+    key = get_llm_api_key()
+    return {"Authorization": f"Bearer {key}"} if key else {}
+
+
 def ensure_ollama_running(timeout: int = 15) -> bool:
     """
     For Ollama: ping /api/tags; auto-launch 'ollama serve' if not running.
@@ -73,7 +83,7 @@ def ensure_ollama_running(timeout: int = 15) -> bool:
         # by the user — we just check if they're reachable.
         health = f"{url}/v1/models"
         try:
-            ok = requests.get(health, timeout=5).status_code == 200
+            ok = requests.get(health, headers=_openai_headers(), timeout=5).status_code == 200
             if ok:
                 print(f"[LLM] OpenAI-compatible server reachable at {url}")
             else:
@@ -252,7 +262,7 @@ def call_llm(
             payload["tools"]       = tools
             payload["tool_choice"] = "auto"
         try:
-            resp = requests.post(endpoint, json=payload, timeout=timeout)
+            resp = requests.post(endpoint, json=payload, headers=_openai_headers(), timeout=timeout)
             resp.raise_for_status()
             choice = resp.json().get("choices", [{}])[0]
             msg    = choice.get("message", {})
@@ -387,14 +397,14 @@ def _stream_openai(
         "model":      model,
         "messages":   messages,
         "stream":     True,
-        "max_tokens": 150,
+        "max_tokens": 512,
     }
     if tools:
         payload["tools"]       = tools
         payload["tool_choice"] = "auto"
 
     try:
-        with requests.post(endpoint, json=payload, timeout=timeout, stream=True) as resp:
+        with requests.post(endpoint, json=payload, headers=_openai_headers(), timeout=timeout, stream=True) as resp:
             resp.raise_for_status()
             full_content = ""
             buf          = ""

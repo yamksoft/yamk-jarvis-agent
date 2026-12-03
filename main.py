@@ -837,13 +837,18 @@ class YamkLive:
         return url, key, f"{url}/auto-login?key={key}", manual
 
     def _on_text_command(self, text: str):
-        if not self._loop or not self.session:
+        if not self._loop:
             return
         # Respect wake-word sleep: a typed command must not be answered while
         # asleep either (the sleep gate is not just for the mic). Wake first with
         # "Hey Yamk" or the WAKE NOW button.
         if self._wake_enabled and not self._awake:
             self.ui.write_log("SYS: I'm asleep — say 'Hey Yamk' or tap WAKE NOW first.")
+            return
+        if getattr(self, "_offline_queue", None) is not None:
+            self._loop.call_soon_threadsafe(self._offline_queue.put_nowait, text)
+            return
+        if not self.session:
             return
         asyncio.run_coroutine_threadsafe(
             self.session.send_client_content(
@@ -2068,6 +2073,81 @@ class YamkLive:
 
     # ── main loop ───────────────────────────────────────────────────────────
 
+    async def _run_offline_mode(self):
+        """Local offline server loop (LM Studio/Ollama + Whisper + SILMA TTS)."""
+        from core.llm_client import ensure_ollama_running, get_llm_settings
+        from core.local_agent import run_local_turn
+        from core.tts import create_tts_player
+
+        self._offline_queue = asyncio.Queue()
+        url, model = get_llm_settings()
+        self.ui.write_log(f"SYS: Offline mode active ({model} @ {url}).")
+        await asyncio.to_thread(ensure_ollama_running)
+
+        try:
+            _cfg = json.loads(open(API_CONFIG_PATH, encoding="utf-8").read())
+        except Exception:
+            _cfg = {}
+
+        tts_player = None
+        try:
+            tts_cfg = dict(_cfg)
+            tts_cfg.setdefault("tts_engine", "silma")
+            tts_player = await asyncio.to_thread(create_tts_player, tts_cfg)
+        except Exception as e:
+            self.ui.write_log(f"SYS: Local TTS unavailable ({e}) — text replies active.")
+
+        sys_cfg = self._build_config()
+        sys_prompt = getattr(sys_cfg, "system_instruction", "") or ""
+        decls = (
+            TOOL_DECLARATIONS
+            + self._action_registry.get_tool_declarations()
+            + self._plugin_registry.get_tool_declarations()
+        )
+
+        def _exec_local_tool(name: str, args: dict) -> str:
+            if name == "recall_memory":
+                return search_memory(args.get("query", ""), limit=8)
+            if name == "save_memory":
+                cat = args.get("category", "notes")
+                k, v = args.get("key", ""), args.get("value", "")
+                if k and v:
+                    update_memory({cat: {k: {"value": v}}})
+                return "Saved."
+            if name == "undo":
+                return undo_stack.undo_last()
+            if name == "system_status":
+                return str(get_system_status())
+            if self._action_registry.has(name):
+                return self._action_registry.run(name, args, {"player": self.ui})
+            if self._plugin_registry.has(name):
+                return self._plugin_registry.run(name, args, player=self.ui)
+            return f"Unknown tool: {name}"
+
+        self.ui.set_state("LISTENING")
+        while True:
+            user_text = await self._offline_queue.get()
+            if not user_text:
+                continue
+            self.ui.set_state("THINKING")
+            self.ui.write_log(f"YOU: {user_text}")
+            try:
+                reply = await asyncio.to_thread(
+                    run_local_turn,
+                    user_text,
+                    sys_prompt,
+                    decls,
+                    _exec_local_tool,
+                )
+            except Exception as e:
+                reply = f"Local LLM error: {e}"
+            self.ui.write_log(f"{self._asst_name}: {reply}")
+            if tts_player and reply:
+                self.set_speaking(True)
+                await asyncio.to_thread(tts_player.speak, reply)
+                self.set_speaking(False)
+            self.ui.set_state("LISTENING")
+
     async def run(self):
         self._loop = asyncio.get_event_loop()
         self._reconnect_event = asyncio.Event()
@@ -2103,6 +2183,12 @@ class YamkLive:
         except Exception as e:
             print(f"[Dashboard] Disabled: {e}")
             self._dashboard = None
+
+        # Check offline_mode toggle: True -> local offline server, False -> Gemini Live
+        from memory.config_manager import get_offline_mode
+        if get_offline_mode():
+            await self._run_offline_mode()
+            return
 
         while True:
             try:

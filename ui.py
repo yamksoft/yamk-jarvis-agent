@@ -60,7 +60,7 @@ except Exception as _e:
 
 from PyQt6.QtWidgets import (
     QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QMainWindow, QPushButton, QScrollArea, QSizePolicy, QSplitter,
+    QMainWindow, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSplitter,
     QGraphicsScene, QGraphicsView,
     QStackedWidget, QTextEdit, QVBoxLayout, QWidget, QProgressBar,
 )
@@ -1641,11 +1641,11 @@ class HueWheel(QWidget):
 class CustomizeOverlay(QWidget):
     """Floating overlay — change assistant name, user name, UI colour and voice."""
 
-    saved = pyqtSignal(str, str, str, str)   # assistant_name, user_name, ui_color, voice
-    _OW, _OH = 400, 588
+    saved = pyqtSignal(str, str, str, str, bool)   # assistant_name, user_name, ui_color, voice, offline_mode
+    _OW, _OH = 400, 646
 
     def __init__(self, assistant_name="YAMK", user_name="",
-                 ui_color=DEFAULT_UI_COLOR, voice="", parent=None):
+                 ui_color=DEFAULT_UI_COLOR, voice="", offline_mode=False, parent=None):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(f"""
@@ -1716,6 +1716,25 @@ class CustomizeOverlay(QWidget):
             voice_row.addWidget(b)
         lay.addLayout(voice_row)
         self._refresh_voice_btns()
+
+        # ── Operation mode — Cloud (Gemini Live) vs Local (Offline) ──────────
+        lay.addSpacing(4)
+        lay.addWidget(_lbl("OPERATION MODE  (restart required on change)", 8,
+                            color=C.TEXT_DIM, align=Qt.AlignmentFlag.AlignLeft))
+        self._sel_offline = bool(offline_mode)
+        self._mode_btns: dict[bool, QPushButton] = {}
+        mode_row = QHBoxLayout(); mode_row.setSpacing(6)
+        for _is_off, _mlabel in ((False, "☁  CLOUD (GEMINI)"), (True, "🖥  LOCAL (OFFLINE)")):
+            mb = QPushButton(_mlabel)
+            mb.setCheckable(True)
+            mb.setFixedHeight(28)
+            mb.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+            mb.setCursor(Qt.CursorShape.PointingHandCursor)
+            mb.clicked.connect(lambda _=False, off=_is_off: self._on_mode_pick(off))
+            self._mode_btns[_is_off] = mb
+            mode_row.addWidget(mb)
+        lay.addLayout(mode_row)
+        self._refresh_mode_btns()
 
         # ── UI colour — colour wheel ─────────────────────────────────────────
         lay.addSpacing(4)
@@ -1789,7 +1808,27 @@ class CustomizeOverlay(QWidget):
         btn_row.addWidget(cancel_btn)
         lay.addLayout(btn_row)
 
-    # ── voice selection ──────────────────────────────────────────────────────
+    # ── voice & operation mode selection ─────────────────────────────────────
+    def _on_mode_pick(self, offline: bool):
+        self._sel_offline = bool(offline)
+        self._refresh_mode_btns()
+
+    def _refresh_mode_btns(self):
+        for off, b in self._mode_btns.items():
+            on = (off == self._sel_offline)
+            b.setChecked(on)
+            if on:
+                b.setStyleSheet(f"""
+                    QPushButton {{ background: {C.PRI_GHO}; color: {C.PRI};
+                        border: 1px solid {C.PRI}; border-radius: 3px; }}
+                """)
+            else:
+                b.setStyleSheet(f"""
+                    QPushButton {{ background: transparent; color: {C.TEXT_MED};
+                        border: 1px solid {C.BORDER}; border-radius: 3px; }}
+                    QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
+                """)
+
     def _on_voice_pick(self, name: str):
         self._sel_voice = name
         self._refresh_voice_btns()
@@ -1852,7 +1891,13 @@ class CustomizeOverlay(QWidget):
     def _save(self):
         name = self._name_input.text().strip() or "YAMK"
         user = self._user_input.text().strip()
-        self.saved.emit(name, user, self._sel_color or DEFAULT_UI_COLOR, self._sel_voice)
+        self.saved.emit(
+            name,
+            user,
+            self._sel_color or DEFAULT_UI_COLOR,
+            self._sel_voice,
+            self._sel_offline,
+        )
         self.hide()
 
 
@@ -5526,12 +5571,14 @@ class MainWindow(QMainWindow):
         cfg = _read_full_config()
         if self._customize_overlay:
             self._customize_overlay.hide()
+        from memory.config_manager import get_offline_mode
         cw = self.centralWidget()
         ov = CustomizeOverlay(
             cfg.get("assistant_name", "YAMK") or "YAMK",
             cfg.get("user_name", ""),
             cfg.get("ui_color", "") or DEFAULT_UI_COLOR,
             cfg.get("voice_name", ""),
+            offline_mode=get_offline_mode(),
             parent=cw,
         )
         ow, oh = CustomizeOverlay._OW, CustomizeOverlay._OH
@@ -5553,7 +5600,7 @@ class MainWindow(QMainWindow):
             retheme_all_widgets(old, current_palette())
 
     def _apply_name_update(self, name: str, user_name: str, ui_color: str = "",
-                           voice: str = ""):
+                           voice: str = "", offline_mode: bool | None = None):
         """Update all name/theme-dependent UI elements and persist to config."""
         self._assistant_name = name.strip() or "YAMK"
         display = self._assistant_name.upper()
@@ -5600,6 +5647,20 @@ class MainWindow(QMainWindow):
 
         if voice_changed and self.on_voice_change:
             self.on_voice_change()
+
+        if offline_mode is not None:
+            from memory.config_manager import get_offline_mode, set_offline_mode
+            if bool(offline_mode) != get_offline_mode():
+                set_offline_mode(bool(offline_mode), update_code=True)
+                mode_lbl = "LOCAL (OFFLINE)" if offline_mode else "CLOUD (GEMINI LIVE)"
+                self._log.append_log(f"SYS: Mode changed to {mode_lbl} — restart required.")
+                QMessageBox.information(
+                    self,
+                    "Restart Required",
+                    f"Operation mode updated to {mode_lbl} (saved in config & code).\n\n"
+                    "Please restart the application to apply this change.\n"
+                    "تم حفظ الوضع الجديد في الإعدادات والكود. يُرجى إعادة تشغيل التطبيق لتفعيله.",
+                )
 
     def _centre_overlay(self, ov) -> None:
         """Place a floating overlay in the middle of the HUD and show it."""

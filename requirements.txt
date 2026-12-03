@@ -91,6 +91,27 @@ PyPDF2                       # file_processor — PDF fallback reader
 python-docx                  # file_processor — .docx reading
 nvidia-ml-py                 # system_monitor + the HUD's GPU meter (NVIDIA)
 
+# ── Offline Models: Whisper STT + SILMA TTS + LM Studio ───────────────────────
+# LM Studio / Ollama communication uses `requests` (declared above).
+faster-whisper>=1.0.3
+torch>=2.0.0
+torchaudio>=2.0.0
+cached_path
+ema_pytorch>=0.5.2
+hydra-core>=1.3.0
+librosa
+pydub
+safetensors
+soundfile
+tomli
+torchdiffeq
+tqdm>=4.65.0
+transformers
+unidecode
+vocos
+x_transformers>=1.31.14
+catt_tashkeel==1.0.2
+
 # ── Optional: heavy extras, install only if you want the feature ──────────────
 # Left out on purpose — together they are several hundred megabytes, which is a
 # lot to download for a fresh clone that may never use them.

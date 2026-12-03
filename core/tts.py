@@ -350,6 +350,73 @@ class KokoroTTSEngine:
             raise synth_error[0]
 
 
+class SilmaTTSEngine:
+    """Offline bilingual (Arabic + English) TTS using local SILMA TTS v1."""
+
+    _DEFAULT_REF_TEXT = (
+        "ويدقق النظر في القرآن الكريم وسائر الكتب السماوية "
+        "ويتبع مسالك الرسل العظام عليهم الصلاة والسلام."
+    )
+
+    def __init__(
+        self,
+        ref_file: str | None = None,
+        ref_text: str | None = None,
+        speed: float = 1.0,
+    ):
+        import sys
+        from memory.config_manager import get_local_model_paths
+
+        paths = get_local_model_paths()
+        repo_src = str(paths["silma_repo"])
+        if repo_src not in sys.path:
+            sys.path.insert(0, repo_src)
+
+        ckpt = paths["silma_ckpt"]
+        vocab = paths["silma_vocab"]
+        if not ckpt.is_file() or not vocab.is_file():
+            raise FileNotFoundError(
+                f"SILMA TTS weights not found in {paths['silma_dir']}"
+            )
+
+        self._ref_file = ref_file or str(paths["silma_ref_audio"])
+        self._ref_text = ref_text or self._DEFAULT_REF_TEXT
+        self._speed = speed
+
+        # Patch silma_tts.api.cached_path so it resolves local weights offline
+        import silma_tts.api as silma_api
+
+        _orig_cached = silma_api.cached_path
+
+        def _local_cached(uri: str, *args, **kwargs):
+            if uri.endswith("/model.pt") or uri == "hf://silma-ai/silma-tts/model.pt":
+                return str(ckpt)
+            if uri.endswith("/vocab.txt") or uri == "hf://silma-ai/silma-tts/vocab.txt":
+                return str(vocab)
+            return _orig_cached(uri, *args, **kwargs)
+
+        silma_api.cached_path = _local_cached
+        try:
+            self._model = silma_api.SilmaTTS(
+                ckpt_file=str(ckpt),
+                vocab_file=str(vocab),
+            )
+        finally:
+            silma_api.cached_path = _orig_cached
+
+    def speak(self, text: str) -> None:
+        wav, sr, _spec = self._model.infer(
+            ref_file=self._ref_file,
+            ref_text=self._ref_text,
+            gen_text=text,
+            speed=self._speed,
+        )
+        arr = _to_numpy(wav)
+        if arr.ndim > 1:
+            arr = arr.mean(axis=1)
+        sd.play(arr, samplerate=int(sr), blocking=True)
+
+
 class ElevenLabsTTSEngine:
     """ElevenLabs cloud TTS – API key required."""
 
@@ -428,7 +495,13 @@ class TTSPlayer:
 
 def create_tts_player(config: dict) -> TTSPlayer:
     engine_name = config.get("tts_engine", "edgetts").lower()
-    if engine_name == "kokoro":
+    if engine_name == "silma":
+        engine = SilmaTTSEngine(
+            ref_file=config.get("silma_ref_file") or None,
+            ref_text=config.get("silma_ref_text") or None,
+            speed=float(config.get("tts_speed", 1.0)),
+        )
+    elif engine_name == "kokoro":
         voice  = config.get("tts_voice", "af_heart")
         speed  = float(config.get("tts_speed", 1.0))
         engine = KokoroTTSEngine(voice=voice, speed=speed)

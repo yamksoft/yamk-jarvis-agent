@@ -246,7 +246,7 @@ def call_llm(
             "model":      model,
             "messages":   messages,
             "stream":     False,
-            "max_tokens": 150,
+            "max_tokens": 512,
         }
         if tools:
             payload["tools"]       = tools

@@ -11,9 +11,21 @@ import numpy as np
 class WhisperSTT:
     """Offline transcription using faster-whisper."""
 
-    def __init__(self, model_name: str = "base", language: str | None = None):
+    def __init__(self, model_name: str = "auto", language: str | None = None):
         import os
+        from pathlib import Path
         from faster_whisper import WhisperModel
+
+        # Prefer the bundled local model directory when available
+        if model_name in ("auto", "local", "large-v3-turbo", "base"):
+            try:
+                from memory.config_manager import get_local_model_paths
+                local_dir = get_local_model_paths()["whisper_dir"]
+                if (local_dir / "model.bin").is_file():
+                    model_name = str(local_dir)
+            except Exception:
+                pass
+
         print(f"[STT] Loading Whisper '{model_name}'…")
         try:
             import torch

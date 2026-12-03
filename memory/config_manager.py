@@ -391,3 +391,67 @@ def save_plugin_enabled(plugin_name: str, enabled: bool) -> None:
     plugins_cfg[plugin_name] = enabled
     data["plugins_enabled"] = plugins_cfg
     CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+
+
+# ── Offline / Local Mode Toggle & Local Model Paths ──────────────────────────
+# Set DEFAULT_OFFLINE_MODE = True to run fully offline via LM Studio / Ollama +
+# local Whisper + local SILMA TTS, or False to use Gemini Live API.
+DEFAULT_OFFLINE_MODE = False
+
+
+def get_offline_mode() -> bool:
+    """Return True to run on local offline server, False for Gemini Live."""
+    cfg = load_api_keys()
+    if "offline_mode" in cfg:
+        return bool(cfg["offline_mode"])
+    return DEFAULT_OFFLINE_MODE
+
+
+def set_offline_mode(enabled: bool, update_code: bool = True) -> None:
+    """Persist offline_mode (True = local server, False = Gemini Live)
+    and update DEFAULT_OFFLINE_MODE directly in this module's source code."""
+    global DEFAULT_OFFLINE_MODE
+    val = bool(enabled)
+    DEFAULT_OFFLINE_MODE = val
+
+    ensure_config_dir()
+    data: dict = {}
+    if CONFIG_FILE.exists():
+        try:
+            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            data = {}
+    data["offline_mode"] = val
+    CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+
+    if update_code:
+        try:
+            import re
+            src_path = Path(__file__).resolve()
+            src = src_path.read_text(encoding="utf-8")
+            new_src = re.sub(
+                r"^DEFAULT_OFFLINE_MODE\s*=\s*(?:True|False)",
+                f"DEFAULT_OFFLINE_MODE = {val}",
+                src,
+                count=1,
+                flags=re.MULTILINE,
+            )
+            if new_src != src:
+                src_path.write_text(new_src, encoding="utf-8")
+        except Exception as e:
+            print(f"[Config] Could not update DEFAULT_OFFLINE_MODE in code: {e}")
+
+
+def get_local_model_paths() -> dict[str, Path]:
+    """Return standard local paths for downloaded STT & TTS models."""
+    base = get_base_dir()
+    silma_dir = base / "models" / "silma-tts"
+    silma_repo = silma_dir / "repo" / "silma-tts-main" / "src"
+    return {
+        "whisper_dir": base / "models" / "faster-whisper-large-v3-turbo-ct2",
+        "silma_dir": silma_dir,
+        "silma_ckpt": silma_dir / "model.pt",
+        "silma_vocab": silma_dir / "vocab.txt",
+        "silma_repo": silma_repo,
+        "silma_ref_audio": silma_repo / "silma_tts" / "infer" / "ref_audio_samples" / "ar.ref.24k.wav",
+    }

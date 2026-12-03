@@ -846,7 +846,7 @@ class YamkLive:
             self.ui.write_log("SYS: I'm asleep — say 'Hey Yamk' or tap WAKE NOW first.")
             return
         if getattr(self, "_offline_queue", None) is not None:
-            self._loop.call_soon_threadsafe(self._offline_queue.put_nowait, text)
+            self._loop.call_soon_threadsafe(self._offline_queue.put_nowait, ("text", text))
             return
         if not self.session:
             return
@@ -2094,8 +2094,92 @@ class YamkLive:
             tts_cfg = dict(_cfg)
             tts_cfg.setdefault("tts_engine", "silma")
             tts_player = await asyncio.to_thread(create_tts_player, tts_cfg)
+            self.ui.write_log("SYS: Local TTS (SILMA) ready.")
         except Exception as e:
             self.ui.write_log(f"SYS: Local TTS unavailable ({e}) — text replies active.")
+
+        whisper_stt = None
+        try:
+            from core.stt import WhisperSTT
+            whisper_stt = await asyncio.to_thread(WhisperSTT, "auto")
+            self.ui.write_log("SYS: Local STT (Whisper) listening on microphone.")
+        except Exception as e:
+            self.ui.write_log(f"SYS: Local STT unavailable ({e}) — text input active.")
+
+        async def _offline_mic_loop():
+            if whisper_stt is None:
+                return
+            import numpy as _np
+            import sounddevice as _sd
+            sr = 16000
+            chunk_samples = 1024
+            rms_threshold = 0.015
+            max_silence_chunks = int(0.9 * sr / chunk_samples)
+            max_utterance_chunks = int(12.0 * sr / chunk_samples)
+
+            def _record_one_utterance() -> str:
+                in_dev = None
+                try:
+                    in_dev = audio_devices.resolve_input_device(get_input_device())
+                except Exception:
+                    in_dev = None
+                frames: list[_np.ndarray] = []
+                in_speech = False
+                silent_chunks = 0
+                with _sd.InputStream(
+                    samplerate=sr, channels=1, dtype="float32",
+                    blocksize=chunk_samples, device=in_dev,
+                ) as stream:
+                    while True:
+                        if self.ui.muted or self._speaking or self._tail_active():
+                            if in_speech and frames:
+                                break
+                            time.sleep(0.05)
+                            continue
+                        if self._ptt_enabled and not self._ptt_active:
+                            if in_speech and frames:
+                                break
+                            time.sleep(0.05)
+                            continue
+                        if self._wake_enabled and not self._awake:
+                            time.sleep(0.1)
+                            continue
+                        data, _ = stream.read(chunk_samples)
+                        mono = data[:, 0].copy()
+                        rms = float(_np.sqrt(_np.mean(mono * mono)))
+                        try:
+                            self.ui.update_mic_level(min(1.0, rms * 12.0))
+                        except Exception:
+                            pass
+                        if rms >= rms_threshold:
+                            in_speech = True
+                            silent_chunks = 0
+                            frames.append(mono)
+                        elif in_speech:
+                            frames.append(mono)
+                            silent_chunks += 1
+                            if silent_chunks >= max_silence_chunks:
+                                break
+                        if len(frames) >= max_utterance_chunks:
+                            break
+                if not frames:
+                    return ""
+                audio = _np.concatenate(frames)
+                if len(audio) < sr * 0.35:
+                    return ""
+                return whisper_stt.transcribe(audio)
+
+            while True:
+                try:
+                    transcript = await asyncio.to_thread(_record_one_utterance)
+                    if transcript and len(transcript.strip()) > 1:
+                        await self._offline_queue.put(("voice", transcript.strip()))
+                except Exception as exc:
+                    print(f"[OfflineSTT] Mic error: {exc}")
+                    await asyncio.sleep(1.0)
+
+        if whisper_stt is not None:
+            asyncio.create_task(_offline_mic_loop())
 
         sys_cfg = self._build_config()
         sys_prompt = getattr(sys_cfg, "system_instruction", "") or ""
@@ -2126,11 +2210,16 @@ class YamkLive:
 
         self.ui.set_state("LISTENING")
         while True:
-            user_text = await self._offline_queue.get()
+            item = await self._offline_queue.get()
+            if isinstance(item, tuple):
+                source, user_text = item
+            else:
+                source, user_text = "voice", str(item)
             if not user_text:
                 continue
             self.ui.set_state("THINKING")
-            self.ui.write_log(f"YOU: {user_text}")
+            if source == "voice":
+                self.ui.write_log(f"You: {user_text}")
             try:
                 reply = await asyncio.to_thread(
                     run_local_turn,

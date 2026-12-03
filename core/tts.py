@@ -383,6 +383,40 @@ class SilmaTTSEngine:
         self._ref_text = ref_text or self._DEFAULT_REF_TEXT
         self._speed = speed
 
+        # nemo_text_processing depends on pynini (no Windows wheel). If missing,
+        # stub the import and disable nemo number normalization cleanly.
+        import types
+        use_normalizer = True
+        try:
+            import nemo_text_processing.text_normalization.normalize  # noqa: F401
+        except ImportError:
+            use_normalizer = False
+            for mod_name in (
+                "nemo_text_processing",
+                "nemo_text_processing.text_normalization",
+                "nemo_text_processing.text_normalization.normalize",
+            ):
+                if mod_name not in sys.modules:
+                    sys.modules[mod_name] = types.ModuleType(mod_name)
+            sys.modules["nemo_text_processing.text_normalization.normalize"].Normalizer = object
+
+        self._use_normalizer = use_normalizer
+
+        # torchaudio >= 2.9 defaults to torchcodec for torchaudio.load(). If
+        # torchcodec is not installed, fall back to soundfile cleanly.
+        try:
+            import torchcodec  # noqa: F401
+        except ImportError:
+            import torch
+            import torchaudio
+            import soundfile as sf
+
+            def _sf_load(uri, *args, **kwargs):
+                data, sr = sf.read(str(uri), dtype="float32", always_2d=True)
+                return torch.from_numpy(data.T.copy()), int(sr)
+
+            torchaudio.load = _sf_load
+
         # Patch silma_tts.api.cached_path so it resolves local weights offline
         import silma_tts.api as silma_api
 
@@ -400,6 +434,7 @@ class SilmaTTSEngine:
             self._model = silma_api.SilmaTTS(
                 ckpt_file=str(ckpt),
                 vocab_file=str(vocab),
+                enable_normalizer=use_normalizer,
             )
         finally:
             silma_api.cached_path = _orig_cached
@@ -410,6 +445,7 @@ class SilmaTTSEngine:
             ref_text=self._ref_text,
             gen_text=text,
             speed=self._speed,
+            normalize_numbers=self._use_normalizer,
         )
         arr = _to_numpy(wav)
         if arr.ndim > 1:

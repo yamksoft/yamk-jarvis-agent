@@ -78,3 +78,46 @@ def summarize_profiles(declarations: Iterable[dict]) -> dict[str, list[str]]:
         prof = classify_tool(name)
         grouped.setdefault(prof, []).append(name)
     return grouped
+
+
+_TINY_ACTION_HINTS = (
+    "open", "run", "search", "find", "file", "folder", "status", "cpu", "ram",
+    "memory", "remember", "recall", "undo", "code", "write", "read", "weather",
+    "افتح", "شغل", "ابحث", "ملف", "مجلد", "تذكر", "الذاكرة", "المعالج", "الرام",
+    "تراجع", "كود", "برمج", "الطقس", "روتين", "مهمة",
+)
+
+
+def adapt_tools_for_capabilities(
+    user_text: str,
+    declarations: Iterable[dict],
+    model_name: str,
+    caps: dict | None = None,
+) -> list[dict]:
+    """Adapt tool declarations to any local model's actual capabilities:
+    - Vision=False -> omit screen_process / close_camera.
+    - Tools=False or tiny (0.5B-1.5B) -> omit OpenAI tools on casual chat.
+    - Tools=True -> keep full capability-matched declarations.
+    """
+    decls = list(declarations)
+    if caps and not caps.get("vision", False):
+        decls = [
+            d for d in decls
+            if (d.get("name") if isinstance(d, dict) else getattr(d, "name", ""))
+            not in ("screen_process", "close_camera")
+        ]
+
+    low_model = (model_name or "").lower()
+    is_tiny = any(sz in low_model for sz in ("0.5b", "1b", "1.5b"))
+    tools_trained = caps.get("tools", not is_tiny) if caps is not None else (not is_tiny)
+
+    if tools_trained and not is_tiny:
+        return decls
+
+    low_text = (user_text or "").lower()
+    if any(h in low_text for h in _TINY_ACTION_HINTS):
+        return filter_declarations(decls, ["core", "dev"])
+    return []
+
+
+select_tools_for_small_model = adapt_tools_for_capabilities

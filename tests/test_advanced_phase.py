@@ -3,8 +3,11 @@ import unittest
 from pathlib import Path
 
 from actions import routines
+from core.llm_client import strip_thinking
 from core.local_agent import run_local_turn, to_openai_tools
-from core.tool_router import classify_tool, filter_declarations, summarize_profiles
+from core.tool_router import (
+    adapt_tools_for_capabilities, classify_tool, filter_declarations, summarize_profiles,
+)
 
 
 class TestAdvancedPhase(unittest.TestCase):
@@ -79,6 +82,48 @@ class TestAdvancedPhase(unittest.TestCase):
             llm_fn=lambda **_kw: next(turns),
         )
         self.assertEqual(ans, "The sum is 7.")
+
+        # Inline <tool_call> fallback for small local models (e.g. 0.5B)
+        inline_turns = iter([
+            {"content": '<tool_call>{"name": "add_nums", "arguments": {"a": 10, "b": 5}}</tool_call>', "tool_calls": []},
+            {"content": "15", "tool_calls": []},
+        ])
+        hist = []
+        ans2 = run_local_turn(
+            "10+5",
+            "You are YAMK.",
+            decls,
+            tool_executor=lambda name, args: str(args["a"] + args["b"]),
+            llm_fn=lambda **_kw: next(inline_turns),
+            history=hist,
+        )
+        self.assertEqual(ans2, "15")
+        self.assertEqual(len(hist), 2)
+
+    def test_capability_adaptation_and_thinking_strip(self):
+        decls = [
+            {"name": "system_status", "description": "cpu"},
+            {"name": "screen_process", "description": "vision"},
+            {"name": "web_search", "description": "web"},
+        ]
+        # Model with tools=True, vision=False drops screen_process
+        no_vis = adapt_tools_for_capabilities(
+            "hello", decls, "google/gemma-4-e4b",
+            caps={"tools": True, "vision": False, "reasoning": True},
+        )
+        self.assertEqual([d["name"] for d in no_vis], ["system_status", "web_search"])
+
+        # Model with tools=False omits tools on casual chat
+        no_tools = adapt_tools_for_capabilities(
+            "hello there", decls, "qwen/qwen2.5-coder-14b",
+            caps={"tools": False, "vision": False, "reasoning": False},
+        )
+        self.assertEqual(no_tools, [])
+
+        self.assertEqual(
+            strip_thinking("<think>internal thought</think>Final answer."),
+            "Final answer.",
+        )
 
 
 if __name__ == "__main__":

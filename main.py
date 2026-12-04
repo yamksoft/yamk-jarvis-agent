@@ -2075,14 +2075,22 @@ class YamkLive:
 
     async def _run_offline_mode(self):
         """Local offline server loop (LM Studio/Ollama + Whisper + SILMA TTS)."""
-        from core.llm_client import ensure_ollama_running, get_llm_settings
+        from core.llm_client import (
+            ensure_ollama_running, get_llm_settings, resolve_active_local_model,
+        )
         from core.local_agent import run_local_turn
         from core.tts import create_tts_player
 
         self._offline_queue = asyncio.Queue()
-        url, model = get_llm_settings()
-        self.ui.write_log(f"SYS: Offline mode active ({model} @ {url}).")
+        url, _cfg_model = get_llm_settings()
         await asyncio.to_thread(ensure_ollama_running)
+        model, model_caps = await asyncio.to_thread(resolve_active_local_model)
+        _cap_str = (
+            f"tools:{'✓' if model_caps.get('tools') else '✗'} | "
+            f"vision:{'✓' if model_caps.get('vision') else '✗'} | "
+            f"reasoning:{'✓' if model_caps.get('reasoning') else '✗'}"
+        )
+        self.ui.write_log(f"SYS: Offline mode active ({model} [{_cap_str}] @ {url}).")
 
         try:
             _cfg = json.loads(open(API_CONFIG_PATH, encoding="utf-8").read())
@@ -2113,30 +2121,43 @@ class YamkLive:
             import sounddevice as _sd
             sr = 16000
             chunk_samples = 1024
-            rms_threshold = 0.015
+            rms_threshold = 0.008
             max_silence_chunks = int(0.9 * sr / chunk_samples)
             max_utterance_chunks = int(12.0 * sr / chunk_samples)
 
             def _record_one_utterance() -> str:
                 in_dev = None
                 try:
-                    in_dev = audio_devices.resolve_input_device(get_input_device())
+                    in_dev = audio_devices.resolve(get_input_device(), "input")
                 except Exception:
                     in_dev = None
                 frames: list[_np.ndarray] = []
                 in_speech = False
                 silent_chunks = 0
-                with _sd.InputStream(
-                    samplerate=sr, channels=1, dtype="float32",
-                    blocksize=chunk_samples, device=in_dev,
-                ) as stream:
+
+                def _open_stream(dev):
+                    return _sd.InputStream(
+                        samplerate=sr, channels=1, dtype="float32",
+                        blocksize=chunk_samples, device=dev,
+                    )
+
+                try:
+                    stream = _open_stream(in_dev)
+                except Exception:
+                    if in_dev is None:
+                        raise
+                    stream = _open_stream(None)
+
+                with stream:
                     while True:
-                        if self.ui.muted or self._speaking or self._tail_active():
+                        with self._speaking_lock:
+                            yamk_speaking = self._is_speaking
+                        if self.ui.muted or yamk_speaking or self._tail_active():
                             if in_speech and frames:
                                 break
                             time.sleep(0.05)
                             continue
-                        if self._ptt_enabled and not self._ptt_active:
+                        if self._ptt_enabled and not self._ptt_held:
                             if in_speech and frames:
                                 break
                             time.sleep(0.05)
@@ -2148,7 +2169,7 @@ class YamkLive:
                         mono = data[:, 0].copy()
                         rms = float(_np.sqrt(_np.mean(mono * mono)))
                         try:
-                            self.ui.update_mic_level(min(1.0, rms * 12.0))
+                            self.ui.set_audio_level(min(1.0, rms * 12.0))
                         except Exception:
                             pass
                         if rms >= rms_threshold:
@@ -2176,20 +2197,42 @@ class YamkLive:
                         await self._offline_queue.put(("voice", transcript.strip()))
                 except Exception as exc:
                     print(f"[OfflineSTT] Mic error: {exc}")
-                    await asyncio.sleep(1.0)
+                    self.ui.write_log(f"SYS: Mic error — {exc}")
+                    await asyncio.sleep(1.5)
 
         if whisper_stt is not None:
             asyncio.create_task(_offline_mic_loop())
 
-        sys_cfg = self._build_config()
-        sys_prompt = getattr(sys_cfg, "system_instruction", "") or ""
+        self._asst_name = (_cfg.get("assistant_name") or "YAMK").strip()
+        _user_name = (_cfg.get("user_name") or "").strip()
+        _mem_summary = format_memory_for_prompt(load_memory())
+        sys_prompt = (
+            f"You are {self._asst_name} (جارفس يمك), a helpful personal desktop AI assistant"
+            f"{f' assisting {_user_name}' if _user_name else ''}. "
+            "Always reply concisely (1-3 sentences) in the user's language (Arabic or English). "
+            "Only call a tool when the user explicitly requests an action or system/memory lookup; "
+            "for greetings or normal chat, reply directly without calling any tool. "
+            "Do not mention Alibaba Cloud or any other developer; you are YamkJarvis.\n"
+            + (_mem_summary[:600] if _mem_summary else "")
+        )
         decls = (
             TOOL_DECLARATIONS
             + self._action_registry.get_tool_declarations()
             + self._plugin_registry.get_tool_declarations()
         )
+        # Compact models (e.g. 0.5B-2B) perform much better with a focused tool set
+        try:
+            from core.tool_router import filter_declarations
+            _profiles = _cfg.get("tool_profiles")
+            if not _profiles and any(sz in model.lower() for sz in ("0.5b", "1b", "1.5b", "2b")):
+                _profiles = ["core", "dev"]
+            if _profiles:
+                decls = filter_declarations(decls, _profiles)
+        except Exception:
+            pass
+        offline_history: list[dict] = []
 
-        def _exec_local_tool(name: str, args: dict) -> str:
+        def _exec_local_tool(name: str, args: dict):
             if name == "recall_memory":
                 return search_memory(args.get("query", ""), limit=8)
             if name == "save_memory":
@@ -2202,6 +2245,25 @@ class YamkLive:
                 return undo_stack.undo_last()
             if name == "system_status":
                 return str(get_system_status())
+            if name == "screen_process":
+                if not model_caps.get("vision"):
+                    return "The active local model does not support vision."
+                import base64
+                angle = str(args.get("angle", "screen")).lower()
+                q = str(args.get("text", "Describe what you see."))
+                if angle == "camera":
+                    img_b, mime_t = _capture_camera()
+                    self.ui.start_camera_stream()
+                else:
+                    img_b, mime_t = _capture_screen()
+                return {
+                    "_vision_b64": base64.b64encode(img_b).decode("ascii"),
+                    "_mime": mime_t,
+                    "prompt": q,
+                }
+            if name == "close_camera":
+                self.ui.stop_camera_stream()
+                return "Camera closed."
             if self._action_registry.has(name):
                 return self._action_registry.run(name, args, {"player": self.ui})
             if self._plugin_registry.has(name):
@@ -2221,12 +2283,17 @@ class YamkLive:
             if source == "voice":
                 self.ui.write_log(f"You: {user_text}")
             try:
+                from core.tool_router import adapt_tools_for_capabilities
+                turn_decls = adapt_tools_for_capabilities(user_text, decls, model, caps=model_caps)
                 reply = await asyncio.to_thread(
                     run_local_turn,
                     user_text,
                     sys_prompt,
-                    decls,
+                    turn_decls,
                     _exec_local_tool,
+                    5,
+                    None,
+                    offline_history,
                 )
             except Exception as e:
                 reply = f"Local LLM error: {e}"

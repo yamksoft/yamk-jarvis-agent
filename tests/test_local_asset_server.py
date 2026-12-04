@@ -7,7 +7,7 @@ from core.local_asset_server import register_file
 
 class TestLocalAssetServer(unittest.TestCase):
     def test_serves_registered_glb_without_base64(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             p = Path(tmp) / "sample.glb"
             payload = b"glTF-binary-test-payload"
             p.write_bytes(payload)

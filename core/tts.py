@@ -363,6 +363,7 @@ class SilmaTTSEngine:
         ref_file: str | None = None,
         ref_text: str | None = None,
         speed: float = 1.0,
+        nfe_step: int = 6,
     ):
         import sys
         from memory.config_manager import get_local_model_paths
@@ -382,6 +383,7 @@ class SilmaTTSEngine:
         self._ref_file = ref_file or str(paths["silma_ref_audio"])
         self._ref_text = ref_text or self._DEFAULT_REF_TEXT
         self._speed = speed
+        self._nfe_step = max(4, int(nfe_step))
 
         # nemo_text_processing depends on pynini (no Windows wheel). If missing,
         # stub the import and disable nemo number normalization cleanly.
@@ -440,17 +442,83 @@ class SilmaTTSEngine:
             silma_api.cached_path = _orig_cached
 
     def speak(self, text: str) -> None:
-        wav, sr, _spec = self._model.infer(
-            ref_file=self._ref_file,
-            ref_text=self._ref_text,
-            gen_text=text,
-            speed=self._speed,
-            normalize_numbers=self._use_normalizer,
-        )
-        arr = _to_numpy(wav)
-        if arr.ndim > 1:
-            arr = arr.mean(axis=1)
-        sd.play(arr, samplerate=int(sr), blocking=True)
+        import re
+        raw_text = (text or "").strip()
+        if not raw_text:
+            return
+
+        # Keep short replies (<= 180 chars) as ONE continuous clip so there is
+        # never an awkward pause between sentences. Only split longer replies
+        # into ~180-char groups and prefetch the next clip while playing.
+        if len(raw_text) <= 180:
+            chunks = [raw_text]
+        else:
+            sentences = [
+                c.strip()
+                for c in re.split(r"(?<=[.!؟?\n])\s+", raw_text)
+                if c.strip()
+            ]
+            chunks: list[str] = []
+            buf = ""
+            for s in sentences:
+                if buf and len(buf) + 1 + len(s) > 180:
+                    chunks.append(buf)
+                    buf = s
+                else:
+                    buf = f"{buf} {s}".strip() if buf else s
+            if buf:
+                chunks.append(buf)
+
+        if len(chunks) == 1:
+            wav, sr, _spec = self._model.infer(
+                ref_file=self._ref_file,
+                ref_text=self._ref_text,
+                gen_text=chunks[0],
+                speed=self._speed,
+                nfe_step=self._nfe_step,
+                normalize_numbers=self._use_normalizer,
+            )
+            arr = _to_numpy(wav)
+            if arr.ndim > 1:
+                arr = arr.mean(axis=1)
+            sd.play(arr, samplerate=int(sr), blocking=True)
+            return
+
+        # Producer-consumer prefetch for multi-chunk replies
+        audio_q: _queue.Queue = _queue.Queue(maxsize=2)
+        err_box: list[Exception] = []
+
+        def _producer():
+            try:
+                for chunk in chunks:
+                    wav, sr, _spec = self._model.infer(
+                        ref_file=self._ref_file,
+                        ref_text=self._ref_text,
+                        gen_text=chunk,
+                        speed=self._speed,
+                        nfe_step=self._nfe_step,
+                        normalize_numbers=self._use_normalizer,
+                    )
+                    arr = _to_numpy(wav)
+                    if arr.ndim > 1:
+                        arr = arr.mean(axis=1)
+                    audio_q.put((arr, int(sr)))
+            except Exception as exc:
+                err_box.append(exc)
+            finally:
+                audio_q.put(None)
+
+        t = threading.Thread(target=_producer, daemon=True)
+        t.start()
+        while True:
+            item = audio_q.get()
+            if item is None:
+                break
+            arr, sr = item
+            sd.play(arr, samplerate=sr, blocking=True)
+        t.join()
+        if err_box:
+            raise err_box[0]
 
 
 class ElevenLabsTTSEngine:

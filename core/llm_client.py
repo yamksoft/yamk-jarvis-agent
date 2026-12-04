@@ -41,7 +41,7 @@ CONFIG_PATH = BASE_DIR / "config" / "api_keys.json"
 
 _DEFAULTS = {
     "llm_url":      "http://localhost:11434",
-    "llm_model":    "llama3.2",
+    "llm_model":    "yamk-coder-0.5b-instruct",
     "llm_provider": "ollama",   # "ollama" | "openai"
 }
 
@@ -236,6 +236,122 @@ def get_llm_settings() -> tuple[str, str]:
     return url, model
 
 
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+
+
+def strip_thinking(text: str) -> str:
+    """Remove <think>...</think> reasoning blocks from model output."""
+    if not text:
+        return ""
+    cleaned = _THINK_BLOCK_RE.sub("", text).strip()
+    # Handle unclosed <think> if max_tokens cut off mid-thought
+    if "<think>" in cleaned.lower():
+        idx = cleaned.lower().find("<think>")
+        cleaned = cleaned[:idx].strip()
+    return cleaned
+
+
+def _infer_caps_from_name(model_id: str) -> dict:
+    low = (model_id or "").lower()
+    is_tiny = any(s in low for s in ("0.5b", "1b", "1.5b"))
+    return {
+        "model": model_id,
+        "loaded": False,
+        "vision": any(k in low for k in ("-vl", "vision", "llava", "gemma-4-e2b", "e2b")),
+        "tools": not is_tiny,
+        "reasoning": any(k in low for k in ("r1", "think", "reason", "qwen3", "gemma-4")),
+        "params": "",
+        "max_context": 32768,
+    }
+
+
+def discover_lmstudio_models(url: str | None = None) -> list[dict]:
+    """Query LM Studio `/api/v1/models` (or `/v1/models` fallback) for LLM capabilities."""
+    base = (url or get_llm_settings()[0]).rstrip("/")
+    headers = _openai_headers()
+    try:
+        r = requests.get(f"{base}/api/v1/models", headers=headers, timeout=4)
+        if r.status_code == 200:
+            raw_models = r.json().get("models") or []
+            out: list[dict] = []
+            for m in raw_models:
+                if m.get("type") and m.get("type") != "llm":
+                    continue
+                caps = m.get("capabilities") or {}
+                reasoning_cfg = caps.get("reasoning")
+                has_reasoning = bool(
+                    isinstance(reasoning_cfg, dict) and "on" in (reasoning_cfg.get("allowed_options") or [])
+                ) or bool(reasoning_cfg is True)
+                loaded = bool(m.get("loaded_instances"))
+                out.append({
+                    "model": m.get("key") or m.get("id") or "",
+                    "display_name": m.get("display_name") or m.get("key") or "",
+                    "loaded": loaded,
+                    "vision": bool(caps.get("vision", False)),
+                    "tools": bool(caps.get("trained_for_tool_use", False)),
+                    "reasoning": has_reasoning,
+                    "params": str(m.get("params_string") or ""),
+                    "max_context": int(m.get("max_context_length") or 32768),
+                })
+            return [m for m in out if m["model"]]
+    except Exception:
+        pass
+
+    try:
+        r = requests.get(f"{base}/v1/models", headers=headers, timeout=4)
+        if r.status_code == 200:
+            out = []
+            for m in (r.json().get("data") or []):
+                mid = m.get("id") or ""
+                if mid:
+                    c = _infer_caps_from_name(mid)
+                    c["display_name"] = mid
+                    out.append(c)
+            return out
+    except Exception:
+        pass
+    return []
+
+
+def resolve_active_local_model(
+    preferred_model: str | None = None,
+    url: str | None = None,
+) -> tuple[str, dict]:
+    """Pick the active local LLM and return `(model_id, capabilities_dict)`.
+
+    - If `preferred_model` is `'auto'` or empty: picks the currently loaded LLM
+      on LM Studio, or the first tool-capable LLM, or the first LLM available.
+    - If `preferred_model` is explicitly set: returns its live capabilities from
+      LM Studio if found (or falls back to a loaded model if configured one is missing).
+    """
+    cfg_url, cfg_model = get_llm_settings()
+    target_url = (url or cfg_url).rstrip("/")
+    pref = (preferred_model if preferred_model is not None else cfg_model).strip()
+
+    models = discover_lmstudio_models(target_url) if get_llm_provider() == "openai" else []
+    if not models:
+        fallback = pref if pref and pref.lower() != "auto" else _DEFAULTS["llm_model"]
+        return fallback, _infer_caps_from_name(fallback)
+
+    by_id = {m["model"]: m for m in models}
+    if pref and pref.lower() != "auto":
+        if pref in by_id:
+            return pref, by_id[pref]
+        # Partial match (e.g. without publisher prefix)
+        for mid, meta in by_id.items():
+            if mid.endswith(f"/{pref}") or pref in mid:
+                return mid, meta
+
+    # Auto-select: prefer currently loaded instance, then tool-capable, then first
+    for m in models:
+        if m.get("loaded"):
+            return m["model"], m
+    for m in models:
+        if m.get("tools"):
+            return m["model"], m
+    return models[0]["model"], models[0]
+
+
 def call_llm(
     messages: list,
     tools:    list | None = None,
@@ -249,6 +365,8 @@ def call_llm(
     """
     url, model = get_llm_settings()
     provider   = get_llm_provider()
+    if provider == "openai" and (not model or model.strip().lower() == "auto"):
+        model, _ = resolve_active_local_model("auto", url=url)
 
     if provider == "openai":
         endpoint = f"{url}/v1/chat/completions"
@@ -256,13 +374,18 @@ def call_llm(
             "model":      model,
             "messages":   messages,
             "stream":     False,
-            "max_tokens": 512,
+            "max_tokens": 1536,
         }
         if tools:
             payload["tools"]       = tools
             payload["tool_choice"] = "auto"
         try:
             resp = requests.post(endpoint, json=payload, headers=_openai_headers(), timeout=timeout)
+            if resp.status_code in (400, 422) and "tools" in payload:
+                # Some local model templates reject OpenAI `tools`; retry plain chat
+                payload.pop("tools", None)
+                payload.pop("tool_choice", None)
+                resp = requests.post(endpoint, json=payload, headers=_openai_headers(), timeout=timeout)
             resp.raise_for_status()
             choice = resp.json().get("choices", [{}])[0]
             msg    = choice.get("message", {})
@@ -282,8 +405,11 @@ def call_llm(
                 }
                 for t in raw_tc
             ]
+            raw_content = (msg.get("content") or "").strip()
+            reasoning = (msg.get("reasoning_content") or "").strip()
             return {
-                "content":    (msg.get("content") or "").strip(),
+                "content":    strip_thinking(raw_content),
+                "reasoning":  reasoning,
                 "tool_calls": tc_list,
             }
         except Exception as e:
